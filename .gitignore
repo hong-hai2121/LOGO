@@ -1,0 +1,29 @@
+# Ignore everything by default
+*
+
+# Allow directories to be traversed
+!*/
+
+# Explicitly exclude specific heavy/video directories
+VIDEOGOC/
+VIDEOLOGO/
+logo video/
+logobackup/
+BACKUP/
+BGM/
+logo/
+logo_cache/
+whisper_cache/
+myenv/
+__pycache__/
+a/
+
+# Allow specific file types
+!*.py
+!*.txt
+!*.md
+!*.gitignore
+!git_commit.bat
+
+# Explicitly exclude sensitive files
+facebook_cookies.txt
