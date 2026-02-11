@@ -17,6 +17,7 @@ whisper_cache/
 myenv/
 __pycache__/
 a/
+danhsach.txt
 
 # Allow specific file types
 !*.py

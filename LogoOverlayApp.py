@@ -11,13 +11,14 @@ from moviepy.editor import (
     ImageClip,
     CompositeVideoClip,
     AudioFileClip,
-    CompositeAudioClip
+    CompositeAudioClip,
+    concatenate_videoclips
 )
 from moviepy.audio.fx.all import audio_loop
 
 # === CẤU HÌNH TỰ ĐỘNG PHÁT HIỆN "FOLLOW" ===
 AUTO_DETECT_FOLLOW = True      # True = tự động phát hiện và cắt, False = tắt
-FOLLOW_KEYWORDS = ["follow", "theo dõi", "subscribe", "đăng ký", "súp lơ", "biết tuốt"]  # Danh sách từ khóa
+FOLLOW_KEYWORDS = ["follow", "theo dõi", "subscribe", "đăng ký"]  # Danh sách từ khóa
 WHISPER_MODEL_PATH = r"D:\Python\LOGO\whisper_cache"  # Thư mục chứa model
 WHISPER_MODEL_SIZE = "medium"  # Model size (tiny, base, small, medium, large)
 CHECK_DURATION = 30  # Kiểm tra 30 giây cuối video
@@ -34,16 +35,47 @@ BGM_VOLUME = 0.9          # Âm lượng nhạc nền (0.0 ~ 1.0)
 VIDEO_VOLUME = 1.0        # Âm lượng tiếng gốc video khi BGM_MODE = "mix"
 
 # === CẤU HÌNH GPU RENDERING ===
+OUTRO_FOLDER = r"D:\Python\LOGO\outro"
 USE_FFMPEG_GPU_RENDER = True  # True = FFmpeg (CPU overlay + NVENC), False = MoviePy
 
 
 class LogoOverlayApp:
-    def __init__(self, master, video_path, logo_paths, scale=0.3, bgm_enable=True, trim_seconds=0.0):
+    def __init__(
+        self,
+        master,
+        video_path,
+        logo_paths,
+        scale=0.3,
+        bgm_enable=True,
+        trim_seconds=0.0,
+        available_outro_videos=None,
+        selected_intro_path=None,
+        selected_outro_path=None,
+    ):
         self.master = master
         self.master.title("Chọn vị trí logo")
         self.scale = scale
         self.bgm_enable = bgm_enable  # Trạng thái bật/tắt nhạc nền
         self.trim_seconds = trim_seconds  # Số giây cần cắt ở cuối video
+        self.available_outro_videos = available_outro_videos or []
+        self.outro_option_map = {"Không dùng": ""}
+        for clip_path in self.available_outro_videos:
+            base_name = os.path.basename(clip_path)
+            option_name = base_name
+            duplicate_idx = 2
+            while option_name in self.outro_option_map:
+                option_name = f"{base_name} ({duplicate_idx})"
+                duplicate_idx += 1
+            self.outro_option_map[option_name] = clip_path
+
+        self.intro_video_var = tk.StringVar(value="Không dùng")
+        self.outro_video_var = tk.StringVar(value="Không dùng")
+        for option_name, path_value in self.outro_option_map.items():
+            if selected_intro_path and path_value == selected_intro_path:
+                self.intro_video_var.set(option_name)
+            if selected_outro_path and path_value == selected_outro_path:
+                self.outro_video_var.set(option_name)
+        self.skip_logo_var = tk.BooleanVar(value=False)
         
         # Hỗ trợ nhiều logo
         if isinstance(logo_paths, str):
@@ -62,6 +94,12 @@ class LogoOverlayApp:
         self.original_frame = frame.copy()
         self.frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale)
         self.frame = cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB)
+
+        # Mở rộng giao diện theo chiều ngang để dễ thao tác.
+        win_w = max(1420, self.frame.shape[1] + 720)
+        win_h = max(760, self.frame.shape[0] + 90)
+        self.master.geometry(f"{win_w}x{win_h}")
+        self.master.minsize(1280, 700)
 
         # === LAYOUT CHÍNH: Canvas bên trái, Controls bên phải ===
         main_frame = tk.Frame(master)
@@ -127,15 +165,25 @@ class LogoOverlayApp:
         self.draw_resize_handles()
 
         # === PANEL ĐIỀU KHIỂN BÊN PHẢI ===
-        control_panel = tk.Frame(main_frame, bg="#f0f0f0", relief=tk.RAISED, borderwidth=2)
-        control_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=10, pady=10, ipadx=15, ipady=15)
+        control_panel = tk.Frame(main_frame, bg="#f0f0f0", relief=tk.RAISED, borderwidth=2, width=640)
+        control_panel.pack(side=tk.RIGHT, fill=tk.BOTH, padx=10, pady=10, ipadx=15, ipady=15)
+        control_panel.pack_propagate(False)
         
         # Tiêu đề
         title_label = tk.Label(control_panel, text="ĐIỀU KHIỂN", font=("Arial", 14, "bold"), bg="#f0f0f0")
         title_label.pack(pady=(0, 15))
+
+        columns_frame = tk.Frame(control_panel, bg="#f0f0f0")
+        columns_frame.pack(fill=tk.BOTH, expand=True)
+
+        left_col = tk.Frame(columns_frame, bg="#f0f0f0")
+        left_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
+
+        right_col = tk.Frame(columns_frame, bg="#f0f0f0")
+        right_col.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0))
         
         # === THÔNG TIN TRẠNG THÁI ===
-        status_frame = tk.LabelFrame(control_panel, text="Trạng thái", bg="#f0f0f0", font=("Arial", 10, "bold"))
+        status_frame = tk.LabelFrame(left_col, text="Trạng thái", bg="#f0f0f0", font=("Arial", 10, "bold"))
         status_frame.pack(fill=tk.X, pady=(0, 15))
         
         # Logo hiện tại
@@ -168,9 +216,39 @@ class LogoOverlayApp:
             font=("Arial", 9)
         )
         self.trim_status_label.pack(anchor=tk.W, padx=10, pady=5)
+
+        # === TÙY CHỌN LOGO / INTRO / OUTRO ===
+        clip_mode_frame = tk.LabelFrame(right_col, text="Logo / Intro / Outro", bg="#f0f0f0", font=("Arial", 10, "bold"))
+        clip_mode_frame.pack(fill=tk.X, pady=(0, 15))
+
+        self.skip_logo_check = tk.Checkbutton(
+            clip_mode_frame,
+            text="Bỏ qua chèn logo vào video",
+            variable=self.skip_logo_var,
+            command=self.on_skip_logo_changed,
+            bg="#f0f0f0",
+            font=("Arial", 9, "bold")
+        )
+        self.skip_logo_check.pack(anchor=tk.W, padx=10, pady=(8, 6))
+
+        clip_options = list(self.outro_option_map.keys())
+
+        intro_row = tk.Frame(clip_mode_frame, bg="#f0f0f0")
+        intro_row.pack(fill=tk.X, padx=10, pady=(0, 5))
+        tk.Label(intro_row, text="Intro:", bg="#f0f0f0", font=("Arial", 9), width=8, anchor=tk.W).pack(side=tk.LEFT)
+        self.intro_menu = tk.OptionMenu(intro_row, self.intro_video_var, *clip_options)
+        self.intro_menu.config(width=28, font=("Arial", 9))
+        self.intro_menu.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        outro_row = tk.Frame(clip_mode_frame, bg="#f0f0f0")
+        outro_row.pack(fill=tk.X, padx=10, pady=(0, 8))
+        tk.Label(outro_row, text="Outro:", bg="#f0f0f0", font=("Arial", 9), width=8, anchor=tk.W).pack(side=tk.LEFT)
+        self.outro_menu = tk.OptionMenu(outro_row, self.outro_video_var, *clip_options)
+        self.outro_menu.config(width=28, font=("Arial", 9))
+        self.outro_menu.pack(side=tk.LEFT, fill=tk.X, expand=True)
         
         # === ĐIỀU CHỈNH TRIM ===
-        trim_frame = tk.LabelFrame(control_panel, text="Cắt video (giây)", bg="#f0f0f0", font=("Arial", 10, "bold"))
+        trim_frame = tk.LabelFrame(left_col, text="Cắt video (giây)", bg="#f0f0f0", font=("Arial", 10, "bold"))
         trim_frame.pack(fill=tk.X, pady=(0, 15))
         
         trim_input_frame = tk.Frame(trim_frame, bg="#f0f0f0")
@@ -207,7 +285,7 @@ class LogoOverlayApp:
         ).pack(pady=(0, 5))
         
         # === LOGO QUICK ACTIONS ===
-        quick_actions_frame = tk.LabelFrame(control_panel, text="Logo Quick Actions", bg="#f0f0f0", font=("Arial", 10, "bold"))
+        quick_actions_frame = tk.LabelFrame(right_col, text="Logo Quick Actions", bg="#f0f0f0", font=("Arial", 10, "bold"))
         quick_actions_frame.pack(fill=tk.X, pady=(0, 15))
         
         # 2 cột cho quick actions
@@ -215,7 +293,7 @@ class LogoOverlayApp:
         qa_grid.pack(pady=8, padx=10)
         
         # Nút Full Width Top
-        full_width_btn = tk.Button(
+        self.full_width_btn = tk.Button(
             qa_grid,
             text="📏 Full Width\nTop",
             command=self.set_full_width_top,
@@ -229,10 +307,10 @@ class LogoOverlayApp:
             width=12,
             height=2
         )
-        full_width_btn.grid(row=0, column=0, padx=5, pady=5)
+        self.full_width_btn.grid(row=0, column=0, padx=5, pady=5)
         
         # Nút Center Horizontal
-        center_btn = tk.Button(
+        self.center_btn = tk.Button(
             qa_grid,
             text="↔️ Center\nHorizontal",
             command=self.center_horizontal,
@@ -246,11 +324,11 @@ class LogoOverlayApp:
             width=12,
             height=2
         )
-        center_btn.grid(row=0, column=1, padx=5, pady=5)
+        self.center_btn.grid(row=0, column=1, padx=5, pady=5)
         
         # === CÁC NÚT CHỨC NĂNG (2 CỘT) ===
-        buttons_frame = tk.LabelFrame(control_panel, text="Controls", bg="#f0f0f0", font=("Arial", 10, "bold"))
-        buttons_frame.pack(fill=tk.BOTH, expand=True, pady=10)
+        buttons_frame = tk.LabelFrame(right_col, text="Controls", bg="#f0f0f0", font=("Arial", 10, "bold"))
+        buttons_frame.pack(fill=tk.X, pady=(0, 10))
         
         # Grid layout cho buttons
         btn_grid = tk.Frame(buttons_frame, bg="#f0f0f0")
@@ -273,6 +351,8 @@ class LogoOverlayApp:
         )
         self.bgm_toggle_button.grid(row=0, column=0, padx=5, pady=5)
         
+        self.next_button = None
+
         # Nút lưu và tiếp tục (cột 2, hàng 1)
         if len(self.logo_paths) > 1:
             self.next_button = tk.Button(
@@ -308,7 +388,7 @@ class LogoOverlayApp:
         self.ok_button.grid(row=1, column=0, columnspan=2, padx=5, pady=10)
         
         # Hướng dẫn sử dụng
-        help_frame = tk.LabelFrame(control_panel, text="Hướng dẫn", bg="#f0f0f0", font=("Arial", 9, "bold"))
+        help_frame = tk.LabelFrame(left_col, text="Hướng dẫn", bg="#f0f0f0", font=("Arial", 9, "bold"))
         help_frame.pack(fill=tk.X, pady=(10, 0))
         
         help_text = tk.Label(
@@ -322,6 +402,8 @@ class LogoOverlayApp:
         help_text.pack(anchor=tk.W, padx=10, pady=8)
         
         self.result = None
+        self.refresh_logo_status()
+        self.on_skip_logo_changed()
 
     def toggle_bgm(self):
         """Bật/tắt nhạc nền"""
@@ -336,6 +418,43 @@ class LogoOverlayApp:
             text=f"🎵 Nhạc nền: {'BẬT' if self.bgm_enable else 'TẮT'}",
             fg="green" if self.bgm_enable else "red"
         )
+
+    def refresh_logo_status(self):
+        """Làm mới text trạng thái logo."""
+        if self.skip_logo_var.get():
+            status_text = "Logo: Bỏ qua chèn logo"
+        else:
+            status_text = (
+                f"Logo: {self.current_logo_index + 1}/{len(self.logo_paths)}\n"
+                f"{os.path.basename(self.logo_paths[self.current_logo_index])}"
+            )
+        self.status_label.config(text=status_text)
+
+    def on_skip_logo_changed(self):
+        """Bật/tắt chế độ bỏ qua logo."""
+        skip_logo = self.skip_logo_var.get()
+        if skip_logo:
+            self.dragging = False
+            self.resizing = None
+        self.refresh_logo_status()
+
+        control_state = tk.DISABLED if skip_logo else tk.NORMAL
+        self.full_width_btn.config(state=control_state)
+        self.center_btn.config(state=control_state)
+        if self.next_button is not None:
+            self.next_button.config(state=control_state)
+
+        canvas_state = tk.HIDDEN if skip_logo else tk.NORMAL
+        self.canvas.itemconfig(self.rect, state=canvas_state)
+        self.canvas.itemconfig(self.logo_image_id, state=canvas_state)
+        for handle in getattr(self, "handle_items", []):
+            self.canvas.itemconfig(handle, state=canvas_state)
+
+    def get_selected_clip_path(self, clip_var):
+        """Lấy đường dẫn thật từ lựa chọn OptionMenu."""
+        selected_name = clip_var.get()
+        selected_path = self.outro_option_map.get(selected_name, "")
+        return selected_path or None
     
     def update_trim_seconds(self):
         """Cập nhật số giây cần cắt từ input field"""
@@ -361,6 +480,9 @@ class LogoOverlayApp:
 
     def on_mouse_down(self, event):
         """Xử lý khi nhấn chuột - bắt đầu drag hoặc resize"""
+        if self.skip_logo_var.get():
+            return
+
         # Kiểm tra xem có click vào handle không
         for i, (hx, hy, handle_name) in enumerate(self.handle_rects):
             if abs(event.x - hx) < self.handle_size and abs(event.y - hy) < self.handle_size:
@@ -382,6 +504,9 @@ class LogoOverlayApp:
     
     def on_mouse_drag(self, event):
         """Xử lý khi kéo chuột - di chuyển hoặc resize logo"""
+        if self.skip_logo_var.get():
+            return
+
         if self.resizing:
             # Resize logic
             dx = event.x - self.resize_start_x
@@ -437,6 +562,9 @@ class LogoOverlayApp:
     
     def set_full_width_top(self):
         """Đặt logo full width ở vị trí top"""
+        if self.skip_logo_var.get():
+            return
+
         # Lấy aspect ratio của logo
         logo_pil = PILImage.open(self.logo_paths[self.current_logo_index])
         logo_aspect = logo_pil.size[0] / logo_pil.size[1]
@@ -450,12 +578,18 @@ class LogoOverlayApp:
     
     def center_horizontal(self):
         """Căn giữa logo theo chiều ngang"""
+        if self.skip_logo_var.get():
+            return
+
         center_x = self.frame.shape[1] // 2
         self.logo_x = center_x - self.logo_w // 2
         self.redraw()
         print("↔️ Logo căn giữa theo chiều ngang")
 
     def resize_logo(self, event):
+        if self.skip_logo_var.get():
+            return
+
         delta = 10 if event.delta > 0 else -10
         self.logo_w = max(20, self.logo_w + delta)
         self.logo_h = max(20, self.logo_h + delta)
@@ -488,6 +622,9 @@ class LogoOverlayApp:
             self.handle_rects.append((x, y, name))
 
     def redraw(self):
+        if self.skip_logo_var.get():
+            return
+
         self.canvas.coords(
             self.rect,
             self.logo_x, self.logo_y,
@@ -501,6 +638,9 @@ class LogoOverlayApp:
 
     def next_logo(self):
         """Lưu vị trí logo hiện tại và chuyển sang logo tiếp theo"""
+        if self.skip_logo_var.get():
+            return
+
         # Lưu vị trí logo hiện tại
         current_position = {
             "logo_path": self.logo_paths[self.current_logo_index],
@@ -523,33 +663,38 @@ class LogoOverlayApp:
             self.logo_y = 50 + (self.current_logo_index * 120)
             
             # Cập nhật label
-            self.status_label.config(
-                text=f"Logo: {self.current_logo_index + 1}/{len(self.logo_paths)}\n{os.path.basename(self.logo_paths[self.current_logo_index])}"
-            )
+            self.refresh_logo_status()
             
             # Nếu đây là logo cuối, ẩn nút "Tiếp theo"
             if self.current_logo_index == len(self.logo_paths) - 1:
-                self.next_button.pack_forget()
+                self.next_button.grid_remove()
             
             # Vẽ lại logo
             self.redraw()
     
     def save_and_exit(self):
-        # Lưu vị trí logo hiện tại (logo cuối cùng)
-        current_position = {
-            "logo_path": self.logo_paths[self.current_logo_index],
-            "x_pct": self.logo_x / self.frame.shape[1],
-            "y_pct": self.logo_y / self.frame.shape[0],
-            "w_pct": self.logo_w / self.frame.shape[1],
-            "h_pct": self.logo_h / self.frame.shape[0],
-        }
-        self.logo_positions.append(current_position)
+        if self.skip_logo_var.get():
+            final_positions = []
+        else:
+            # Lưu vị trí logo hiện tại (logo cuối cùng)
+            current_position = {
+                "logo_path": self.logo_paths[self.current_logo_index],
+                "x_pct": self.logo_x / self.frame.shape[1],
+                "y_pct": self.logo_y / self.frame.shape[0],
+                "w_pct": self.logo_w / self.frame.shape[1],
+                "h_pct": self.logo_h / self.frame.shape[0],
+            }
+            self.logo_positions.append(current_position)
+            final_positions = self.logo_positions
         
         # Trả về danh sách tất cả vị trí logo, trạng thái BGM và trim seconds
         self.result = {
-            "positions": self.logo_positions,
+            "positions": final_positions,
             "bgm_enable": self.bgm_enable,
-            "trim_seconds": self.trim_seconds
+            "trim_seconds": self.trim_seconds,
+            "skip_logo": self.skip_logo_var.get(),
+            "intro_path": self.get_selected_clip_path(self.intro_video_var),
+            "outro_path": self.get_selected_clip_path(self.outro_video_var),
         }
         self.master.quit()
         self.master.destroy()
@@ -783,6 +928,91 @@ def get_random_bgm_from_folder(
     return random.choice(tracks)
 
 
+def pick_default_video(video_paths, keyword):
+    """Ưu tiên file có chứa keyword trong tên, nếu không có thì trả về None."""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return None
+    for video_path in video_paths:
+        if kw in os.path.basename(video_path).lower():
+            return video_path
+    return None
+
+
+def append_intro_outro_to_video(main_video_path, output_path, intro_path=None, outro_path=None):
+    """
+    Ghép intro/main/outro bằng MoviePy.
+    Intro và outro đều có thể None.
+    """
+    clip_paths = []
+    if intro_path:
+        clip_paths.append(intro_path)
+    clip_paths.append(main_video_path)
+    if outro_path:
+        clip_paths.append(outro_path)
+
+    opened_clips = []
+    final_clip = None
+    try:
+        for clip_path in clip_paths:
+            opened_clips.append(VideoFileClip(clip_path))
+
+        final_clip = concatenate_videoclips(opened_clips, method="compose")
+
+        codec = GPU_CODEC if GPU_CODEC else "libx264"
+        ff_args = []
+        if "nvenc" in (codec or ""):
+            ff_args = [
+                "-preset", "p7",
+                "-rc", "vbr",
+                "-cq", "19",
+                "-b:v", "6M",
+                "-maxrate", "8M",
+                "-bufsize", "12M",
+            ]
+        elif codec in ("h264_qsv", "h264_amf"):
+            ff_args = ["-b:v", "6M", "-maxrate", "8M", "-bufsize", "12M"]
+
+        write_kwargs = {
+            "codec": codec,
+            "audio_codec": "aac",
+            "logger": "bar",
+            "ffmpeg_params": ff_args + [
+                "-pix_fmt", "yuv420p",
+                "-profile:v", "high",
+                "-movflags", "+faststart",
+            ],
+        }
+        if codec == "libx264":
+            write_kwargs["preset"] = "ultrafast"
+
+        print(f"🎞️ Ghép intro/outro: {os.path.basename(output_path)}")
+        final_clip.write_videofile(output_path, **write_kwargs)
+    except Exception as e:
+        print(f"⚠️ Lỗi ghép intro/outro ({e}), fallback CPU...")
+        if final_clip is not None:
+            final_clip.write_videofile(
+                output_path,
+                codec="libx264",
+                audio_codec="aac",
+                threads=4,
+                preset="medium",
+                logger="bar",
+                ffmpeg_params=[
+                    "-pix_fmt", "yuv420p",
+                    "-profile:v", "high",
+                    "-movflags", "+faststart",
+                ],
+            )
+        else:
+            raise
+    finally:
+        if final_clip is not None:
+            final_clip.close()
+        for clip in opened_clips:
+            clip.close()
+
+
 def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FOLLOW_KEYWORDS):
     """
     Phát hiện từ khóa 'follow' trong N giây cuối video bằng Whisper
@@ -876,7 +1106,15 @@ def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FO
         return 0
 
 
-def run_logo_overlay_selector(video_path, logo_paths, bgm_enable=True, trim_seconds=0.0):
+def run_logo_overlay_selector(
+    video_path,
+    logo_paths,
+    bgm_enable=True,
+    trim_seconds=0.0,
+    available_outro_videos=None,
+    selected_intro_path=None,
+    selected_outro_path=None,
+):
     """
     Mở GUI để chọn vị trí cho tất cả logo, chọn chế độ BGM và trim duration
     logo_paths: string (1 logo) hoặc list of strings (nhiều logo)
@@ -884,7 +1122,16 @@ def run_logo_overlay_selector(video_path, logo_paths, bgm_enable=True, trim_seco
     trim_seconds: float - số giây cần cắt ở cuối (mặc định 0 = không cắt)
     """
     root = tk.Tk()
-    app = LogoOverlayApp(root, video_path, logo_paths, bgm_enable=bgm_enable, trim_seconds=trim_seconds)
+    app = LogoOverlayApp(
+        root,
+        video_path,
+        logo_paths,
+        bgm_enable=bgm_enable,
+        trim_seconds=trim_seconds,
+        available_outro_videos=available_outro_videos,
+        selected_intro_path=selected_intro_path,
+        selected_outro_path=selected_outro_path,
+    )
     root.mainloop()
     return app.result
 
@@ -919,73 +1166,79 @@ def render_video_with_ffmpeg_gpu(video_path, logo_positions_list, output_path, t
     
     # Build filter_complex for overlays
     # Format: [logo]format=rgba,scale=W:H[scaled]; [base][scaled]overlay=X:Y[out]
+    has_logo = len(logo_positions_list) > 0
     filters = []
     prev_label = "[0:v]"
-    
+
     for i, logo_cfg in enumerate(logo_positions_list):
         # Calculate pixel positions
         x = int(logo_cfg["x_pct"] * vw)
         y = int(logo_cfg["y_pct"] * vh)
         w = int(logo_cfg["w_pct"] * vw)
         h = int(logo_cfg["h_pct"] * vh)
-        
-        logo_label = f"[lg{i+1}]"
+
         scaled_label = f"[lg{i+1}s]"
         out_label = f"[v{i+1}]"
-        
+
         # Format logo to RGBA and scale
         filters.append(f"[{i+1}:v]format=rgba,scale={w}:{h}{scaled_label}")
-        
+
         # Overlay on previous video
         filters.append(f"{prev_label}{scaled_label}overlay={x}:{y}:format=auto{out_label}")
-        
+
         prev_label = out_label
-    
-    # Final label
+
     final_label = prev_label
     audio_map = "0:a?"
-    
+    trim_duration = None
+
     # Trim if needed
     if trim_seconds > 0 and duration > trim_seconds:
         trim_duration = duration - trim_seconds
-        trim_label = "[vfinal]"
-        filters.append(f"{final_label}trim=0:{trim_duration},setpts=PTS-STARTPTS{trim_label}")
-        final_label = trim_label
-        
-        # Also trim audio
-        audio_trim_label = "[afinal]"
-        filters.append(f"[0:a]atrim=0:{trim_duration},asetpts=PTS-STARTPTS{audio_trim_label}")
-        audio_map = audio_trim_label
-        
+        if has_logo:
+            trim_label = "[vfinal]"
+            filters.append(f"{final_label}trim=0:{trim_duration},setpts=PTS-STARTPTS{trim_label}")
+            final_label = trim_label
+
+            # Also trim audio
+            audio_trim_label = "[afinal]"
+            filters.append(f"[0:a]atrim=0:{trim_duration},asetpts=PTS-STARTPTS{audio_trim_label}")
+            audio_map = audio_trim_label
+
         print(f"   ✂️ Cắt {trim_seconds:.2f}s cuối (video duration: {duration:.2f}s → {trim_duration:.2f}s)")
-    else:
-        if trim_seconds > 0:
-            print(f"   ⚠️ Video quá ngắn ({duration:.2f}s), không cắt")
-    
-    filter_str = ";".join(filters)
-    
-    # Debug output
-    print(f"   🔍 Filter: {filter_str[:200]}...")
-    
+    elif trim_seconds > 0:
+        print(f"   ⚠️ Video quá ngắn ({duration:.2f}s), không cắt")
+
+    use_filter_complex = len(filters) > 0
+    filter_str = ";".join(filters) if use_filter_complex else ""
+
+    if use_filter_complex:
+        print(f"   🔍 Filter: {filter_str[:200]}...")
+
     # Build full command
-    cmd = [
-        "ffmpeg", "-y",
-        *inputs,
-        "-filter_complex", filter_str,
-        "-map", final_label,
-        "-map", audio_map,
-        "-c:v", "h264_nvenc",
-        "-preset", "p7",
-        "-rc", "vbr",
-        "-cq", "19",
-        "-b:v", "6M",
-        "-maxrate", "8M",
-        "-bufsize", "12M",
-        "-c:a", "aac",
-        "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        output_path
-    ]
+    cmd = ["ffmpeg", "-y", *inputs]
+    if use_filter_complex:
+        cmd.extend(["-filter_complex", filter_str, "-map", final_label, "-map", audio_map])
+    else:
+        cmd.extend(["-map", "0:v", "-map", "0:a?"])
+        if trim_duration is not None:
+            cmd.extend(["-t", f"{trim_duration}"])
+
+    cmd.extend(
+        [
+            "-c:v", "h264_nvenc",
+            "-preset", "p7",
+            "-rc", "vbr",
+            "-cq", "19",
+            "-b:v", "6M",
+            "-maxrate", "8M",
+            "-bufsize", "12M",
+            "-c:a", "aac",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+    )
     
     print(f"   🎬 Pipeline: CPU Overlay + NVENC Encode")
     subprocess.run(cmd, check=True)
@@ -997,6 +1250,7 @@ def main():
     input_folder = r"D:\Python\LOGO\VIDEOGOC"
     output_folder = r"D:\Python\LOGO\VIDEOLOGO"
     logo_folder = r"D:\Python\LOGO\logo"
+    outro_folder = OUTRO_FOLDER
 
     if not os.path.isdir(input_folder):
         print("❌ Thư mục VIDEO GỐC không tồn tại.")
@@ -1007,6 +1261,15 @@ def main():
         print("❌ Không tìm thấy video nào trong thư mục.")
         return
 
+    available_outro_videos = []
+    if os.path.isdir(outro_folder):
+        available_outro_videos = list_videos_in_folder(outro_folder)
+    else:
+        print(f"⚠️ Không tìm thấy thư mục outro: {outro_folder}")
+
+    default_intro_path = pick_default_video(available_outro_videos, "intro")
+    default_outro_path = pick_default_video(available_outro_videos, "outro")
+
     print(f"⚙️ Trim Mode: {'BẬT' if TRIM_ENABLE else 'TẮT'} ({TRIM_SECONDS}s nếu bật)")
     print(f"🎵 BGM Mode: {'BẬT' if BGM_ENABLE else 'TẮT'} - {BGM_MODE}\n")
 
@@ -1015,10 +1278,25 @@ def main():
     print(f"🎯 Tìm thấy {len(all_logos)} logo:")
     for idx, logo in enumerate(all_logos, 1):
         print(f"   {idx}. {os.path.basename(logo)}")
+
+    if available_outro_videos:
+        print(f"🎞️ Tìm thấy {len(available_outro_videos)} video trong thư mục outro:")
+        for idx, clip_path in enumerate(available_outro_videos, 1):
+            print(f"   {idx}. {os.path.basename(clip_path)}")
+    else:
+        print("ℹ️ Không có video trong thư mục outro.")
     
     # Chọn vị trí cho TẤT CẢ logo bằng cách dùng video đầu tiên
     print(f"\n📍 Chọn vị trí cho {len(all_logos)} logo từ video đầu tiên...")
-    result = run_logo_overlay_selector(videos[0], all_logos, bgm_enable=BGM_ENABLE, trim_seconds=TRIM_SECONDS)
+    result = run_logo_overlay_selector(
+        videos[0],
+        all_logos,
+        bgm_enable=BGM_ENABLE,
+        trim_seconds=TRIM_SECONDS,
+        available_outro_videos=available_outro_videos,
+        selected_intro_path=default_intro_path,
+        selected_outro_path=default_outro_path,
+    )
     
     if not result:
         print("❌ Bạn chưa chọn vị trí logo.")
@@ -1027,10 +1305,16 @@ def main():
     logo_positions = result["positions"]
     bgm_enabled = result["bgm_enable"]
     trim_seconds = result["trim_seconds"]
+    skip_logo = result.get("skip_logo", False)
+    intro_path = result.get("intro_path")
+    outro_path = result.get("outro_path")
     
     print(f"✅ Đã lưu vị trí cho {len(logo_positions)} logo")
     print(f"🎵 Chế độ nhạc nền: {'BẬT' if bgm_enabled else 'TẮT (giữ nguyên âm thanh gốc)'}")
-    print(f"✂️ Cắt cuối video: {trim_seconds}s\n")
+    print(f"✂️ Cắt cuối video: {trim_seconds}s")
+    print(f"🏷️ Chèn logo: {'BỎ QUA' if skip_logo else 'BẬT'}")
+    print(f"🎬 Intro: {os.path.basename(intro_path) if intro_path else 'Không dùng'}")
+    print(f"🎬 Outro: {os.path.basename(outro_path) if outro_path else 'Không dùng'}\n")
 
     # Tạo thư mục output và xoá file cũ
     os.makedirs(output_folder, exist_ok=True)
@@ -1039,6 +1323,8 @@ def main():
         if os.path.isfile(file_path):
             os.remove(file_path)
     print("🧹 Đã xóa toàn bộ video cũ trong VIDEOLOGO")
+
+    effective_logo_positions = [] if skip_logo else logo_positions
 
     # Xử lý từng video với TẤT CẢ logo
     for video_path in videos:
@@ -1069,9 +1355,13 @@ def main():
 
         filename = os.path.basename(video_path)
         output_path = os.path.join(output_folder, filename)
+        render_output_path = output_path
+        need_concat_intro_outro = bool(intro_path or outro_path)
+        if need_concat_intro_outro:
+            render_output_path = os.path.join(output_folder, f"__base__{filename}")
         
-        logo_names = ", ".join([os.path.basename(lp["logo_path"]) for lp in logo_positions])
-        print(f"🛠 Đang xử lý: {filename} với {len(logo_positions)} logo: {logo_names}")
+        logo_names = ", ".join([os.path.basename(lp["logo_path"]) for lp in effective_logo_positions]) if effective_logo_positions else "KHONG CHEN LOGO"
+        print(f"🛠 Đang xử lý: {filename} với {len(effective_logo_positions)} logo: {logo_names}")
         
         # === RENDER: FFmpeg GPU hoặc MoviePy ===
         if USE_FFMPEG_GPU_RENDER:
@@ -1079,16 +1369,16 @@ def main():
             try:
                 render_video_with_ffmpeg_gpu(
                     video_path, 
-                    logo_positions, 
-                    output_path,
+                    effective_logo_positions, 
+                    render_output_path,
                     trim_seconds=final_trim
                 )
             except Exception as e:
                 print(f"   ⚠️ FFmpeg GPU lỗi ({e}), fallback sang MoviePy...")
                 render_video_with_logo(
                     video_path, 
-                    logo_positions, 
-                    output_path, 
+                    effective_logo_positions, 
+                    render_output_path, 
                     bgm_path=bgm_path, 
                     bgm_enabled=bgm_enabled, 
                     trim_seconds=final_trim
@@ -1097,12 +1387,22 @@ def main():
             # CPU MoviePy rendering (chậm hơn)
             render_video_with_logo(
                 video_path, 
-                logo_positions, 
-                output_path, 
+                effective_logo_positions, 
+                render_output_path, 
                 bgm_path=bgm_path, 
                 bgm_enabled=bgm_enabled, 
                 trim_seconds=final_trim
             )
+
+        if need_concat_intro_outro:
+            append_intro_outro_to_video(
+                render_output_path,
+                output_path,
+                intro_path=intro_path,
+                outro_path=outro_path,
+            )
+            if os.path.exists(render_output_path):
+                os.remove(render_output_path)
 
     print("\n✅ Hoàn tất! Toàn bộ video đã được xuất ra:", output_folder)
 
@@ -1110,3 +1410,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
