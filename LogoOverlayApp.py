@@ -18,7 +18,7 @@ from moviepy.audio.fx.all import audio_loop
 
 # === CẤU HÌNH TỰ ĐỘNG PHÁT HIỆN "FOLLOW" ===
 AUTO_DETECT_FOLLOW = True      # True = tự động phát hiện và cắt, False = tắt
-FOLLOW_KEYWORDS = ["follow", "theo dõi", "subscribe", "đăng ký"]  # Danh sách từ khóa
+FOLLOW_KEYWORDS = ["follow", "theo dõi", "subscribe", "đăng ký", "theo dõi kênh", "đăng ký kênh"]  # Danh sách từ khóa
 WHISPER_MODEL_PATH = r"D:\Python\LOGO\whisper_cache"  # Thư mục chứa model
 WHISPER_MODEL_SIZE = "medium"  # Model size (tiny, base, small, medium, large)
 CHECK_DURATION = 30  # Kiểm tra 30 giây cuối video
@@ -87,12 +87,17 @@ class LogoOverlayApp:
         # Load logo hiện tại
         self.logo_img = cv2.imread(self.logo_paths[self.current_logo_index], cv2.IMREAD_UNCHANGED)
         self.video = cv2.VideoCapture(video_path)
+        if not self.video.isOpened():
+            raise RuntimeError("Không mở được video để hiển thị preview.")
 
-        ret, frame = self.video.read()
-        if not ret:
-            raise RuntimeError("Không đọc được frame đầu tiên của video.")
-        self.original_frame = frame.copy()
-        self.frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale)
+        preview_frame = self.get_preview_frame(self.video)
+        self.video.release()
+        self.video = None
+
+        if preview_frame is None:
+            raise RuntimeError("Không đọc được frame preview của video.")
+        self.original_frame = preview_frame.copy()
+        self.frame = cv2.resize(preview_frame, (0, 0), fx=scale, fy=scale)
         self.frame = cv2.cvtColor(self.frame, cv2.COLOR_BGR2RGB)
 
         # Mở rộng giao diện theo chiều ngang để dễ thao tác.
@@ -404,6 +409,43 @@ class LogoOverlayApp:
         self.result = None
         self.refresh_logo_status()
         self.on_skip_logo_changed()
+
+    def get_preview_frame(self, video_capture, scan_seconds=3.0):
+        """
+        Lấy frame preview dễ nhìn:
+        - Ưu tiên frame đầu tiên không đen trong vài giây đầu
+        - Nếu không tìm được thì fallback frame đầu tiên đọc được
+        """
+        fps = video_capture.get(cv2.CAP_PROP_FPS)
+        if not fps or fps <= 0 or fps > 240:
+            fps = 25.0
+        total_frames = int(video_capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+        # Lấy frame đầu làm fallback
+        video_capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        ok, first_frame = video_capture.read()
+        if not ok or first_frame is None:
+            return None
+
+        max_scan_frame = int(scan_seconds * fps)
+        step = max(1, int(fps // 5))  # sample khoảng 5 frame/giây
+        candidate_indices = [0] + list(range(step, max_scan_frame + 1, step))
+
+        for frame_idx in candidate_indices:
+            if total_frames > 0 and frame_idx >= total_frames:
+                break
+            video_capture.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ok, frame = video_capture.read()
+            if not ok or frame is None:
+                continue
+
+            # Nhiều video social có frame 0 đen hoàn toàn/fade in -> bỏ qua
+            mean_val = float(frame.mean())
+            max_val = int(frame.max())
+            if mean_val > 8.0 or max_val > 35:
+                return frame
+
+        return first_frame
 
     def toggle_bgm(self):
         """Bật/tắt nhạc nền"""
@@ -1016,10 +1058,18 @@ def append_intro_outro_to_video(main_video_path, output_path, intro_path=None, o
 def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FOLLOW_KEYWORDS):
     """
     Phát hiện từ khóa 'follow' trong N giây cuối video bằng Whisper
-    Returns: số giây cần cắt (0 nếu không tìm thấy)
+    Returns: dict chứa thông tin phát hiện và số giây cần cắt
     """
+    default_result = {
+        "trim_seconds": 0,
+        "matched": False,
+        "keyword": "",
+        "sentence": "",
+        "actual_time": None,
+    }
+
     if not AUTO_DETECT_FOLLOW:
-        return 0
+        return default_result
     
     try:
         print(f"🎙️ Đang phân tích audio: {os.path.basename(video_path)}")
@@ -1027,6 +1077,7 @@ def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FO
         # Get video duration
         video = VideoFileClip(video_path)
         duration = video.duration
+        clip = None
         
         # Extract audio từ N giây cuối (tối ưu performance)
         if duration <= check_duration:
@@ -1042,6 +1093,8 @@ def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FO
         # Export audio tạm
         temp_audio = "temp_whisper_audio.wav"
         audio_clip.write_audiofile(temp_audio, verbose=False, logger=None)
+        if clip is not None:
+            clip.close()
         video.close()
         
         # Load Whisper model
@@ -1096,14 +1149,27 @@ def detect_follow_keyword(video_path, check_duration=CHECK_DURATION, keywords=FO
                     
                     print(f"   ✅ Phát hiện '{keyword}' tại {actual_time:.1f}s")
                     print(f"   ✂️ Cắt tại {cut_time:.1f}s (lùi {buffer_time}s) → Cắt {trim_seconds:.2f}s")
-                    return trim_seconds
+                    return {
+                        "trim_seconds": trim_seconds,
+                        "matched": True,
+                        "keyword": keyword,
+                        "sentence": segment["text"].strip(),
+                        "actual_time": actual_time,
+                    }
         
-        print(f"   ℹ️ Không tìm thấy từ khóa 'follow' trong 30s cuối")
-        return 0
+        print(f"   ℹ️ Không tìm thấy từ khóa 'follow' trong {check_duration}s cuối")
+        return default_result
         
     except Exception as e:
         print(f"   ⚠️ Lỗi Whisper detection: {e}")
-        return 0
+        return default_result
+
+
+def append_follow_keyword_log(log_file_path, video_goc_link, video_logo_link, detected_sentence):
+    with open(log_file_path, "a", encoding="utf-8") as log_file:
+        log_file.write(f"VideoGOc: {video_goc_link}\n")
+        log_file.write(f"VideoLogo: {video_logo_link}\n")
+        log_file.write(f"Câu chứa từ khóa phát hiện: {detected_sentence}\n\n")
 
 
 def run_logo_overlay_selector(
@@ -1323,6 +1389,7 @@ def main():
         if os.path.isfile(file_path):
             os.remove(file_path)
     print("🧹 Đã xóa toàn bộ video cũ trong VIDEOLOGO")
+    follow_log_path = os.path.join(output_folder, "follow_keyword_log.txt")
 
     effective_logo_positions = [] if skip_logo else logo_positions
 
@@ -1331,9 +1398,16 @@ def main():
         filename = os.path.basename(video_path)
         
         # === AUTO-DETECT "FOLLOW" VỚI WHISPER ===
-        auto_trim = 0
+        follow_detection = {
+            "trim_seconds": 0,
+            "matched": False,
+            "keyword": "",
+            "sentence": "",
+            "actual_time": None,
+        }
         if AUTO_DETECT_FOLLOW:
-            auto_trim = detect_follow_keyword(video_path)
+            follow_detection = detect_follow_keyword(video_path)
+        auto_trim = follow_detection["trim_seconds"]
         
         # Quyết định trim duration
         if auto_trim > 0:
@@ -1403,6 +1477,16 @@ def main():
             )
             if os.path.exists(render_output_path):
                 os.remove(render_output_path)
+
+        if follow_detection["matched"]:
+            detected_sentence = follow_detection["sentence"] or "(không có nội dung)"
+            append_follow_keyword_log(
+                follow_log_path,
+                video_path,
+                output_path,
+                detected_sentence,
+            )
+            print(f"📝 Đã ghi log FOLLOW vào: {follow_log_path}")
 
     print("\n✅ Hoàn tất! Toàn bộ video đã được xuất ra:", output_folder)
 
